@@ -148,49 +148,6 @@ The map zooms to fit the fetched extent.
 
 Click **"Clear Layers"** to remove all soundscape layers from the project.
 
----
-
-## Plugin Architecture
-
-```
-City_Sound_Visualizer/
-├── __init__.py                  # QGIS plugin entry point (classFactory)
-├── city_sound_visualizer.py     # Toolbar/menu integration
-├── soundscape_dialog.py         # PyQt5 dialog with all UI controls
-├── sound_classification.py      # POI lookup table + 24-hour temporal profiles
-├── osm_fetcher.py               # Overpass API queries + GeoJSON parsing
-├── renderer.py                  # QGIS memory layer creation + categorized styling
-├── metadata.txt                 # QGIS plugin metadata
-└── icons/
-    └── icon.svg                 # Toolbar icon
-```
-
-### Data flow
-
-```
-User input (location, radius)
-        │
-        ▼
-  osm_fetcher.py ──── Overpass API ──── OpenStreetMap
-        │
-        ▼
-  sound_classification.py
-  (match tags → sound source + color)
-        │
-        ▼
-  renderer.py
-  (create memory layers, apply categorized
-   symbology with time-weighted opacity)
-        │
-        ▼
-  QGIS map canvas
-        ▲
-        │
-  soundscape_dialog.py
-  (hour slider / weekday toggle → update opacity)
-```
-
----
 
 ## Customization
 
