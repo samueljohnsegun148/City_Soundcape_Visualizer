@@ -1,0 +1,10 @@
+[general]
+name=City Sound Visualizer
+qgisMinimumVersion=3.22
+description=Visualize urban soundscapes using OpenStreetMap data with temporal dynamics.
+version=1.0.0
+author=Samuel S. J.; Imani Neger
+about=Maps urban sound sources from OpenStreetMap land use data. 
+tags=soundscape,noise,acoustics,osm,urban,sound,temporal
+homepage=https://github.com/city-sound-visualizer
+category=Analysis
