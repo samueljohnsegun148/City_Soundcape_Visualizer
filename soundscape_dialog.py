@@ -1,4 +1,3 @@
-
 # Main dialog for City Sound Visualizer.
 
 
@@ -13,9 +12,15 @@ from PyQt5.QtWidgets import (
 )
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt5.QtGui import QColor, QPainter
+from PyQt5.QtGui import QColor, QPainter, QCursor
+from qgis.core import QgsMessageLog, Qgis, QgsPointXY, QgsWkbTypes
+from qgis.gui import QgsMapTool, QgsRubberBand
 from .sound_classification import SOUND_SOURCE_COLORS, POI_TEMPORAL
-from .osm_fetcher import build_chunked_queries, fetch_one_query, parse_osm_elements
+from .osm_fetcher import (
+    build_combined_query, build_chunked_queries,
+    build_combined_query_bbox, build_chunked_queries_bbox,
+    fetch_one_query, parse_osm_elements
+)
 from .renderer import (
     create_soundscape_layers, update_temporal_styling, remove_soundscape_layers
 )
@@ -47,6 +52,25 @@ class FetchWorker(QThread):
 
     def run(self):
         try:
+            # Fast path: everything in a single request.
+            self.chunk_done.emit("all tags (single request)", 0, 1, 0)
+            try:
+                data = fetch_one_query(
+                    build_combined_query(self.lat, self.lon, self.radius),
+                    is_cancelled=lambda: self._cancel)
+                features = parse_osm_elements(data)
+                self.chunk_done.emit("all tags", 1, 1, len(features))
+                self.all_done.emit(features)
+                return
+            except Exception as e:
+                if self._cancel:
+                    self.log.emit("Fetch cancelled.")
+                    return
+                QgsMessageLog.logMessage(
+                    f"Single request failed: {e}", "City Sound Visualizer", Qgis.Warning)
+                self.log.emit(f"Single request failed ({e}); retrying in chunks...")
+
+            # Fallback: one request per tag key (e.g. very large radius).
             queries = build_chunked_queries(self.lat, self.lon, self.radius)
             total_queries = len(queries)
             all_features = []
@@ -57,7 +81,7 @@ class FetchWorker(QThread):
                     self.log.emit("Fetch cancelled.")
                     return
                 try:
-                    data = fetch_one_query(query)
+                    data = fetch_one_query(query, is_cancelled=lambda: self._cancel)
                     features = parse_osm_elements(data, seen_ids)
                     all_features.extend(features)
                     self.log.emit(f"[{i+1}/{total_queries}] {tag}: +{len(features)} features")
@@ -74,6 +98,122 @@ class FetchWorker(QThread):
                 self.all_done.emit(all_features)
         except Exception as e:
             self.error.emit(str(e))
+
+
+class BboxFetchWorker(QThread):
+    """Same as FetchWorker but takes a raw bounding box instead of center+radius."""
+    chunk_done = pyqtSignal(str, int, int, int)
+    all_done = pyqtSignal(list)
+    error = pyqtSignal(str)
+    log = pyqtSignal(str)
+
+    def __init__(self, south, west, north, east):
+        super().__init__()
+        self.south = south
+        self.west = west
+        self.north = north
+        self.east = east
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            self.chunk_done.emit("all tags (single request)", 0, 1, 0)
+            try:
+                data = fetch_one_query(
+                    build_combined_query_bbox(
+                        self.south, self.west, self.north, self.east),
+                    is_cancelled=lambda: self._cancel)
+                features = parse_osm_elements(data)
+                self.chunk_done.emit("all tags", 1, 1, len(features))
+                self.all_done.emit(features)
+                return
+            except Exception as e:
+                if self._cancel:
+                    self.log.emit("Fetch cancelled.")
+                    return
+                QgsMessageLog.logMessage(
+                    f"Single request failed: {e}", "City Sound Visualizer", Qgis.Warning)
+                self.log.emit(f"Single request failed ({e}); retrying in chunks...")
+
+            queries = build_chunked_queries_bbox(
+                self.south, self.west, self.north, self.east)
+            total_queries = len(queries)
+            all_features = []
+            seen_ids = set()
+            failed_tags = []
+            for i, (tag, query) in enumerate(queries):
+                if self._cancel:
+                    self.log.emit("Fetch cancelled.")
+                    return
+                try:
+                    data = fetch_one_query(query, is_cancelled=lambda: self._cancel)
+                    features = parse_osm_elements(data, seen_ids)
+                    all_features.extend(features)
+                    self.log.emit(f"[{i+1}/{total_queries}] {tag}: +{len(features)} features")
+                except Exception as e:
+                    failed_tags.append(tag)
+                    self.log.emit(f"[{i+1}/{total_queries}] {tag}: FAILED ({e})")
+                self.chunk_done.emit(tag, i + 1, total_queries, len(all_features))
+            if failed_tags and not all_features:
+                self.error.emit(
+                    f"All queries failed. Tags: {', '.join(failed_tags)}\n"
+                    f"Check your internet connection.")
+            else:
+                self.all_done.emit(all_features)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class RectangleMapTool(QgsMapTool):
+    """Click-and-drag rectangle selection on the QGIS map canvas."""
+    rectangle_drawn = pyqtSignal(float, float, float, float)  # south, west, north, east
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self.rubberband = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        self.rubberband.setColor(QColor(45, 100, 235, 60))
+        self.rubberband.setStrokeColor(QColor(45, 100, 235, 200))
+        self.rubberband.setWidth(2)
+        self.start_point = None
+        self.is_drawing = False
+        self.setCursor(QCursor(Qt.CrossCursor))
+
+    def canvasPressEvent(self, event):
+        self.start_point = self.toMapCoordinates(event.pos())
+        self.is_drawing = True
+        self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
+
+    def canvasMoveEvent(self, event):
+        if not self.is_drawing or self.start_point is None:
+            return
+        end_point = self.toMapCoordinates(event.pos())
+        self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
+        self.rubberband.addPoint(QgsPointXY(self.start_point.x(), self.start_point.y()))
+        self.rubberband.addPoint(QgsPointXY(end_point.x(), self.start_point.y()))
+        self.rubberband.addPoint(QgsPointXY(end_point.x(), end_point.y()))
+        self.rubberband.addPoint(QgsPointXY(self.start_point.x(), end_point.y()))
+        self.rubberband.addPoint(QgsPointXY(self.start_point.x(), self.start_point.y()))
+        self.rubberband.show()
+
+    def canvasReleaseEvent(self, event):
+        if not self.is_drawing or self.start_point is None:
+            return
+        self.is_drawing = False
+        end_point = self.toMapCoordinates(event.pos())
+        south = min(self.start_point.y(), end_point.y())
+        north = max(self.start_point.y(), end_point.y())
+        west = min(self.start_point.x(), end_point.x())
+        east = max(self.start_point.x(), end_point.x())
+        self.rubberband.reset()
+        if abs(north - south) > 0.0001 and abs(east - west) > 0.0001:
+            self.rectangle_drawn.emit(south, west, north, east)
+
+    def deactivate(self):
+        self.rubberband.reset()
+        super().deactivate()
 
 
 class ColorSwatch(QWidget):
@@ -101,6 +241,9 @@ class SoundscapeDialog(QDialog):
         self.iface = iface
         self.parsed_features = []
         self.worker = None
+        self.rect_tool = None
+        self.previous_map_tool = None
+        self.selected_bbox = None          # (south, west, north, east) or None
         self.setWindowTitle("City Sound Visualizer")
         self.setMinimumWidth(440)
         self.setMinimumHeight(720)
@@ -140,6 +283,36 @@ class SoundscapeDialog(QDialog):
         self.radius_spin.setSingleStep(100)
         self.radius_spin.setValue(500)
         g.addWidget(self.radius_spin, 3, 1)
+        self.goto_btn = QPushButton("Go")
+        self.goto_btn.setToolTip("Zoom map to these coordinates")
+        self.goto_btn.setStyleSheet(
+            "QPushButton{padding:4px 10px;border-radius:3px;"
+            "background:#f3f4f6;border:1px solid #d1d5db;}"
+            "QPushButton:hover{background:#e5e7eb;}")
+        self.goto_btn.clicked.connect(
+            lambda: self._zoom_to(self.lat_spin.value(), self.lon_spin.value()))
+        g.addWidget(self.goto_btn, 3, 3)
+
+        # Separator
+        g.addWidget(QLabel("-- or draw a rectangle --"), 4, 0, 1, 4, Qt.AlignCenter)
+
+        # Select Area button
+        self.select_area_btn = QPushButton("Select Area on Map")
+        self.select_area_btn.setStyleSheet(
+            "QPushButton{background:#7c3aed;color:white;font-weight:bold;"
+            "padding:6px;border-radius:4px;}"
+            "QPushButton:hover{background:#6d28d9;}"
+            "QPushButton:checked{background:#4c1d95;}")
+        self.select_area_btn.setCheckable(True)
+        self.select_area_btn.clicked.connect(self._toggle_rect_tool)
+        g.addWidget(self.select_area_btn, 5, 0, 1, 4)
+
+        # Label showing selected bbox
+        self.bbox_label = QLabel("")
+        self.bbox_label.setStyleSheet("color:#7c3aed;font-size:11px;font-style:italic;")
+        self.bbox_label.setWordWrap(True)
+        g.addWidget(self.bbox_label, 6, 0, 1, 4)
+
         grp.setLayout(g)
         main.addWidget(grp)
 
@@ -294,14 +467,75 @@ class SoundscapeDialog(QDialog):
             with urlopen(req, timeout=15) as resp:
                 results = json.loads(resp.read().decode("utf-8"))
             if results:
-                self.lat_spin.setValue(float(results[0]["lat"]))
-                self.lon_spin.setValue(float(results[0]["lon"]))
+                lat = float(results[0]["lat"])
+                lon = float(results[0]["lon"])
+                self.lat_spin.setValue(lat)
+                self.lon_spin.setValue(lon)
                 name = results[0].get("display_name", place)
                 self.status_label.setText(f"Found: {name[:80]}")
+                self._zoom_to(lat, lon)
             else:
                 self.status_label.setText("Location not found.")
         except Exception as e:
             self.status_label.setText(f"Geocode error: {e}")
+
+    def _zoom_to(self, lat, lon):
+        """Zoom the map canvas to a lat/lon location."""
+        from qgis.core import (
+            QgsPointXY, QgsCoordinateReferenceSystem,
+            QgsCoordinateTransform, QgsProject, QgsRectangle,
+        )
+        canvas = self.iface.mapCanvas()
+        project = QgsProject.instance()
+        canvas_crs = canvas.mapSettings().destinationCrs()
+
+        point = QgsPointXY(lon, lat)
+        if canvas_crs.authid() != "EPSG:4326":
+            transform = QgsCoordinateTransform(
+                QgsCoordinateReferenceSystem("EPSG:4326"),
+                canvas_crs, project)
+            point = transform.transform(point)
+
+        # Zoom to roughly 1 km around the point
+        radius = self.radius_spin.value()
+        # Scale factor depends on CRS; for EPSG:3857 ~1 degree ≈ 111 km
+        if canvas_crs.authid() == "EPSG:3857":
+            r = radius * 1.5  # metres work directly in 3857 near equator-ish
+        else:
+            r = radius / 111320.0 * 1.5  # convert metres to degrees
+
+        extent = QgsRectangle(
+            point.x() - r, point.y() - r,
+            point.x() + r, point.y() + r)
+        canvas.setExtent(extent)
+        canvas.refresh()
+
+    # ── RECTANGLE SELECTION ──
+
+    def _toggle_rect_tool(self, checked):
+        canvas = self.iface.mapCanvas()
+        if checked:
+            self.select_area_btn.setText("Click & drag on map...")
+            self.previous_map_tool = canvas.mapTool()
+            self.rect_tool = RectangleMapTool(canvas)
+            self.rect_tool.rectangle_drawn.connect(self._on_rectangle_drawn)
+            canvas.setMapTool(self.rect_tool)
+        else:
+            self.select_area_btn.setText("Select Area on Map")
+            if self.previous_map_tool:
+                canvas.setMapTool(self.previous_map_tool)
+            self.rect_tool = None
+
+    def _on_rectangle_drawn(self, south, west, north, east):
+        self.selected_bbox = (south, west, north, east)
+        self.bbox_label.setText(
+            f"Selected: ({south:.4f}, {west:.4f}) to ({north:.4f}, {east:.4f})")
+        self.select_area_btn.setChecked(False)
+        self.select_area_btn.setText("Select Area on Map")
+        if self.previous_map_tool:
+            self.iface.mapCanvas().setMapTool(self.previous_map_tool)
+        self.rect_tool = None
+        self.status_label.setText("Area selected. Click 'Fetch OSM Data' to download.")
 
     # ── FETCH ──
 
@@ -310,12 +544,19 @@ class SoundscapeDialog(QDialog):
         self.cancel_btn.setVisible(True)
         self.visualize_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.status_label.setText("Starting fetch...")
         self.data_label.setText("")
         self.parsed_features = []
-        self.worker = FetchWorker(
-            self.lat_spin.value(), self.lon_spin.value(), self.radius_spin.value())
+
+        if self.selected_bbox:
+            s, w, n, e = self.selected_bbox
+            self.worker = BboxFetchWorker(s, w, n, e)
+        else:
+            self.worker = FetchWorker(
+                self.lat_spin.value(), self.lon_spin.value(), self.radius_spin.value())
+
         self.worker.chunk_done.connect(self._on_chunk_done)
         self.worker.all_done.connect(self._on_fetch_done)
         self.worker.error.connect(self._on_fetch_error)
@@ -326,9 +567,22 @@ class SoundscapeDialog(QDialog):
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.status_label.setText("Cancelling...")
+            # Give the thread 2 seconds to stop gracefully,
+            # then force-kill it (urlopen blocks and ignores the flag)
+            if not self.worker.wait(2000):
+                self.worker.terminate()
+                self.worker.wait()
+            self.progress_bar.setVisible(False)
+            self.cancel_btn.setVisible(False)
+            self.fetch_btn.setEnabled(True)
+            self.status_label.setText("Fetch cancelled.")
 
     def _on_chunk_done(self, tag, current, total_queries, feat_count):
-        self.progress_bar.setValue(int(100 * current / max(total_queries, 1)))
+        if current == 0:
+            self.progress_bar.setRange(0, 0)   # busy indicator while waiting
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(int(100 * current / max(total_queries, 1)))
         self.status_label.setText(
             f"Fetching [{current}/{total_queries}]: {tag}  |  {feat_count} features so far")
 
@@ -431,6 +685,8 @@ class SoundscapeDialog(QDialog):
     def _clear_layers(self):
         remove_soundscape_layers()
         self.parsed_features = []
+        self.selected_bbox = None
+        self.bbox_label.setText("")
         self.visualize_btn.setEnabled(False)
         self.data_label.setText("")
         self.iface.mapCanvas().refresh()
@@ -441,4 +697,7 @@ class SoundscapeDialog(QDialog):
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(3000)
+        if self.rect_tool:
+            self.rect_tool.deactivate()
+            self.rect_tool = None
         super().closeEvent(event)

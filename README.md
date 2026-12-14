@@ -38,10 +38,10 @@ The plugin maps 100+ OSM tag combinations to 12 sound source categories. Each ca
 | Color | Hex Code | Sound Source | Example POIs |
 |-------|----------|--------------|-------------|
 | ![#D34604](https://placehold.co/15x15/D34604/D34604.png) | `#D34604` | Human — music | Bars, pubs, cafés, restaurants, nightclubs, music venues, stages |
-| ![##fb023d](https://placehold.co/15x15/FB023D/FB023D.png) | `#fb023d` | Human — children | Schools, kindergartens |
+| ![#E18350](https://placehold.co/15x15/E18350/E18350.png) | `#E18350` | Human — children | Schools, kindergartens |
 | ![#F7CEB3](https://placehold.co/15x15/F7CEB3/F7CEB3.png) | `#F7CEB3` | Human | Residential, offices, libraries, colleges, museums, pedestrian paths |
 | ![#FF9B21](https://placehold.co/15x15/FF9B21/FF9B21.png) | `#FF9B21` | Human — sport | Stadiums, sports halls, sports centres, ice rinks |
-| ![#EA7dE6](https://placehold.co/15x15/ea7de6/eaA7de6.png) | `#EA7dE6` | Human — mechanical | Residential roads, service roads, cycleways, train stations, bus stops |
+| ![#4d20c3](https://placehold.co/15x15/4d20c3/4d20c3.png) | `#4d20c3` | Human — mechanical | Residential roads, service roads, cycleways, train stations, bus stops |
 | ![#4d20c3](https://placehold.co/15x15/4d20c3/4d20c3.png) | `#4d20c3` | Mechanical — construction | Construction sites, industrial buildings |
 | ![#605ece](https://placehold.co/15x15/605ece/605ece.png) | `#605ece` | Mechanical — transportation | Motorways, primary/secondary roads, bus stations, parking, ports |
 | ![#4182e6](https://placehold.co/15x15/4182e6/4182e6.png) | `#4182e6` | Mechanical — alarm | Fire stations, police stations, ambulance stations |
@@ -148,6 +148,49 @@ The map zooms to fit the fetched extent.
 
 Click **"Clear Layers"** to remove all soundscape layers from the project.
 
+---
+
+## Plugin Architecture
+
+```
+City_Sound_Visualizer/
+├── __init__.py                  # QGIS plugin entry point (classFactory)
+├── city_sound_visualizer.py     # Toolbar/menu integration
+├── soundscape_dialog.py         # PyQt5 dialog with all UI controls
+├── sound_classification.py      # POI lookup table + 24-hour temporal profiles
+├── osm_fetcher.py               # Overpass API queries + GeoJSON parsing
+├── renderer.py                  # QGIS memory layer creation + categorized styling
+├── metadata.txt                 # QGIS plugin metadata
+└── icons/
+    └── icon.svg                 # Toolbar icon
+```
+
+### Data flow
+
+```
+User input (location, radius)
+        │
+        ▼
+  osm_fetcher.py ──── Overpass API ──── OpenStreetMap
+        │
+        ▼
+  sound_classification.py
+  (match tags → sound source + color)
+        │
+        ▼
+  renderer.py
+  (create memory layers, apply categorized
+   symbology with time-weighted opacity)
+        │
+        ▼
+  QGIS map canvas
+        ▲
+        │
+  soundscape_dialog.py
+  (hour slider / weekday toggle → update opacity)
+```
+
+---
 
 ## Customization
 
